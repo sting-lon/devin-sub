@@ -49,3 +49,7 @@ Pi stores the token in its credential store. To replace the token, run
 ```bash
 pi remove npm:devin-sub
 ```
+
+## License
+
+[MIT](LICENSE)

@@ -29,6 +29,7 @@
     "src/*.ts",
     "README.md",
     "CHANGELOG.md",
+    "LICENSE",
     "tsconfig.json",
     "assets/*.png"
   ],
