@@ -8,12 +8,14 @@ import {
 	MAX_OUTPUT_TOKENS,
 	PROVIDER_ID,
 	UPSTREAM_BASE,
+	basicAuthorization,
 	buildClientMetadata,
 	normalizeToken,
 	pbBytes,
 	readFields,
 	WIRE_BYTES,
 	WIRE_VARINT,
+	upstreamPost,
 } from "./devin";
 
 export interface CatalogModel {
@@ -29,7 +31,10 @@ export interface CatalogModel {
 	fastMode?: boolean;
 	context1m?: boolean;
 	isDefault?: boolean;
+	kind?: number;
 }
+
+const CATALOG_SCHEMA = 2;
 
 interface CatalogSnapshot {
 	fetchedAt: number;
@@ -49,8 +54,11 @@ const CatalogField = {
 const ModelSpecField = {
 	contextWindow: 4,
 	maxOutputTokens: 13,
+	kind: 22,
 	familySlug: 23,
 } as const;
+
+const HIDDEN_MODEL_KINDS = new Set([4, 6]);
 
 const FamilyInfoField = {
 	name: 1,
@@ -182,6 +190,8 @@ function parseModelSpec(buffer: Buffer, model: CatalogModel): void {
 		} else if (entry.wire === WIRE_VARINT && entry.field === ModelSpecField.maxOutputTokens) {
 			const maxOut = Number(entry.value as bigint);
 			if (maxOut > 0) model.maxOutputTokens = maxOut;
+		} else if (entry.wire === WIRE_VARINT && entry.field === ModelSpecField.kind) {
+			model.kind = Number(entry.value as bigint);
 		} else if (entry.wire === WIRE_BYTES && entry.field === ModelSpecField.familySlug) {
 			const slug = (entry.value as Buffer).toString("utf8");
 			if (slug) model.familySlug = slug;
@@ -251,7 +261,7 @@ export function parseCatalog(buffer: Buffer): CatalogModel[] {
 				parseFamilyInfo(entry.value as Buffer, model);
 			}
 		}
-		if (model.uid) models.push(model);
+		if (model.uid && !HIDDEN_MODEL_KINDS.has(model.kind ?? 0)) models.push(model);
 	}
 	return models;
 }
@@ -264,19 +274,23 @@ export async function fetchCatalog(token: string, signal?: AbortSignal, baseUrl?
 	if (catalogInFlight !== undefined) return catalogInFlight;
 	const url = `${(baseUrl || UPSTREAM_BASE).replace(/\/+$/, "")}${CATALOG_PATH}`;
 	catalogInFlight = (async () => {
-		const response = await fetch(url, {
-			method: "POST",
-			headers: {
-				Authorization: `Basic ${token}-${token}`,
-				"Content-Type": "application/proto",
-				"Connect-Protocol-Version": "1",
-				"Accept-Encoding": "gzip",
-			},
-			body: new Uint8Array(pbBytes(1, buildClientMetadata(token))),
-			signal,
-		});
-		if (!response.ok) throw new Error(`Devin catalog request failed (HTTP ${response.status})`);
-		return parseCatalog(Buffer.from(await response.arrayBuffer()));
+		const response = await upstreamPost(
+			url,
+			[
+				["authorization", basicAuthorization(token)],
+				["content-type", "application/proto"],
+				["connect-protocol-version", "1"],
+				["accept", "*/*"],
+				["accept-encoding", "gzip"],
+			],
+			pbBytes(1, buildClientMetadata(token, { capabilities: true })),
+			{ signal },
+		);
+		const payload = await response.buffer();
+		if (response.status < 200 || response.status >= 300) {
+			throw new Error(`Devin catalog request failed (HTTP ${response.status})`);
+		}
+		return parseCatalog(payload);
 	})().finally(() => {
 		catalogInFlight = undefined;
 	});
@@ -288,7 +302,8 @@ export function readCatalogCache(): CatalogSnapshot | undefined {
 		if (!existsSync(CATALOG_CACHE_FILE)) return undefined;
 		const parsed = JSON.parse(readFileSync(CATALOG_CACHE_FILE, "utf8")) as Partial<CatalogSnapshot>;
 		if (!parsed.models?.length) return undefined;
-		return { fetchedAt: parsed.fetchedAt ?? 0, models: parsed.models };
+		const current = (parsed as { schema?: number }).schema === CATALOG_SCHEMA;
+		return { fetchedAt: current ? (parsed.fetchedAt ?? 0) : 0, models: parsed.models };
 	} catch {
 		return undefined;
 	}
@@ -297,7 +312,7 @@ export function readCatalogCache(): CatalogSnapshot | undefined {
 export function writeCatalogCache(models: CatalogModel[]): void {
 	try {
 		if (!existsSync(EXTENSION_DIR)) mkdirSync(EXTENSION_DIR, { recursive: true });
-		writeFileSync(CATALOG_CACHE_FILE, JSON.stringify({ fetchedAt: Date.now(), models }));
+		writeFileSync(CATALOG_CACHE_FILE, JSON.stringify({ schema: CATALOG_SCHEMA, fetchedAt: Date.now(), models }));
 		cachedIndex = undefined;
 	} catch {
 		return;
@@ -401,6 +416,10 @@ function effortDistance(a: string, b: string): number {
 	const ib = EFFORT_ORDER.indexOf(b as (typeof EFFORT_ORDER)[number]);
 	if (ia === -1 || ib === -1) return Number.POSITIVE_INFINITY;
 	return Math.abs(ia - ib);
+}
+
+export function catalogMaxOutputTokens(uid: string): number | undefined {
+	return getCatalogIndex().byUid.get(uid)?.maxOutputTokens;
 }
 
 export function resolveModelUid(modelId: string, thinkingLevel?: string): string {

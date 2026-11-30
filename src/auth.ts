@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { OAuthCredential, ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { fetchCatalog, writeCatalogCache } from "./catalog";
-import { API_BASE, APP_BASE, normalizeToken } from "./devin";
+import { API_BASE, APP_BASE, normalizeToken, resolveUserId } from "./devin";
 
 const CALLBACK_HOST = "127.0.0.1";
 const CALLBACK_PATH = "/callback";
@@ -291,6 +291,7 @@ export async function loginDevin(interaction: ProviderAuthInteraction): Promise<
 			AbortSignal.any([interaction.signal, AbortSignal.timeout(CATALOG_PRIME_TIMEOUT_MS)]),
 		).catch(() => []);
 		if (primed.length > 0) writeCatalogCache(primed);
+		await resolveUserId(normalized).catch(() => undefined);
 		return { type: "oauth", access: normalized, refresh: token, expires: Date.now() + TOKEN_LIFETIME_MS };
 	} finally {
 		server.close();

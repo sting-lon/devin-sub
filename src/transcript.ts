@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
+import type { SystemMessage, ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
+import { getSystemMessageText } from "@earendil-works/pi-ai";
 
 export interface DevinImage {
 	data: string;
@@ -30,6 +31,7 @@ export interface DevinPrompt {
 	signatureType?: string;
 	images?: DevinImage[];
 	modelUid?: string;
+	injected?: boolean;
 }
 
 export interface ModelIdentity {
@@ -58,8 +60,12 @@ interface ContentBlock {
 }
 
 const signatureTypes = new Map<string, string>();
-const GEMINI_MODEL_PATTERN = /^gemini/i;
-const GEMINI_SIGNATURE_TYPE = "gemini";
+const SIGNATURE_TYPE_BY_MODEL: Array<[RegExp, string]> = [
+	[/^(claude|opus|sonnet|haiku)/i, "anthropic"],
+	[/^gemini/i, "gemini"],
+	[/^(gpt|o\d|codex|compactor)/i, "openai"],
+	[/^swe-/i, "sealed"],
+];
 export const DATA_URL_PREFIX = /^data:[^;]+;base64,/;
 export const WHITESPACE = /\s+/g;
 const EMPTY_TOOL_OUTPUT = "(no output)";
@@ -76,7 +82,11 @@ export function rememberSignature(signature: string, type: string | undefined): 
 }
 
 export function signatureTypeOf(signature: string, modelId: string): string | undefined {
-	return signatureTypes.get(signature) ?? (GEMINI_MODEL_PATTERN.test(modelId) ? GEMINI_SIGNATURE_TYPE : undefined);
+	const remembered = signatureTypes.get(signature);
+	if (remembered) return remembered;
+	if (signature.startsWith("sealed.")) return "sealed";
+	if (/^\s*\[\s*\{\s*"id"\s*:\s*"rs_/.test(signature)) return "openai";
+	return SIGNATURE_TYPE_BY_MODEL.find(([pattern]) => pattern.test(modelId))?.[1];
 }
 
 function contentBlocks(content: unknown): ContentBlock[] {
@@ -131,14 +141,13 @@ function newPrompt(source: PromptSource, content: string, extra: Partial<DevinPr
 	return { messageId: randomUUID(), source, content, ...extra };
 }
 
-
 function appendUserPrompt(prompts: DevinPrompt[], message: { content?: unknown }): void {
 	const content = typeof message.content === "string" ? message.content.trim() : textOfBlocks(message.content);
 	const images = imagesOfContent(message.content);
 	if (!content && images.length === 0) return;
 
 	const previous = prompts.at(-1);
-	if (previous?.source !== PROMPT_SOURCE_USER) {
+	if (previous?.source !== PROMPT_SOURCE_USER || previous.injected) {
 		prompts.push(newPrompt(PROMPT_SOURCE_USER, content || IMAGE_ONLY_CONTENT, images.length > 0 ? { images } : {}));
 		return;
 	}
@@ -213,17 +222,20 @@ function appendToolResultPrompt(
 	);
 }
 
-const MAX_CACHE_BREAKPOINTS = 2;
-
 function applyCacheBreakpoints(prompts: DevinPrompt[]): void {
-	let remaining = MAX_CACHE_BREAKPOINTS;
-	for (let i = prompts.length - 1; i >= 0 && remaining > 0; i -= 1) {
-		const source = prompts[i].source;
-		if (source === PROMPT_SOURCE_USER || source === PROMPT_SOURCE_TOOL) {
+	for (let i = prompts.length - 1; i >= 0; i -= 1) {
+		if (prompts[i].source === PROMPT_SOURCE_USER && !prompts[i].injected) {
 			prompts[i].cacheControl = true;
-			remaining -= 1;
+			break;
 		}
 	}
+	const last = prompts.at(-1);
+	if (last?.source === PROMPT_SOURCE_TOOL) last.cacheControl = true;
+}
+
+function appendInjectedPrompt(prompts: DevinPrompt[], message: SystemMessage): void {
+	const content = getSystemMessageText(message).trim();
+	if (content) prompts.push(newPrompt(PROMPT_SOURCE_USER, content, { injected: true }));
 }
 
 type TranscriptMessage = { role?: string; content?: unknown; provider?: string; model?: string; toolCallId?: string; toolName?: string };
@@ -232,9 +244,12 @@ export function toPrompts(context: TranscriptContext, from?: ModelIdentity): Dev
 	const prompts: DevinPrompt[] = [];
 	const state: PromptState = { pendingCalls: [] };
 
-	for (const message of context.messages as TranscriptMessage[]) {
+	const messages = context.messages as TranscriptMessage[];
+	for (const [index, message] of messages.entries()) {
 		if (!message || typeof message !== "object") continue;
-		if (message.role === "user") appendUserPrompt(prompts, message);
+		if (message.role === "system") {
+			if (index > 0) appendInjectedPrompt(prompts, message as unknown as SystemMessage);
+		} else if (message.role === "user") appendUserPrompt(prompts, message);
 		else if (message.role === "assistant") appendAssistantPrompt(prompts, message, state, from);
 		else if (message.role === "toolResult") appendToolResultPrompt(prompts, message, state);
 	}

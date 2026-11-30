@@ -10,12 +10,12 @@ import type {
 	TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
-	collapseSystemMessages,
 	createAssistantMessageEventStream,
-	getCurrentSystemPrompt,
 	getCurrentTools,
+	getInitialSystemMessage,
+	getSystemMessageText,
 } from "@earendil-works/pi-ai";
-import { resolveModelUid } from "./catalog";
+import { catalogMaxOutputTokens, resolveModelUid } from "./catalog";
 import {
 	type DevinPrompt,
 	DATA_URL_PREFIX,
@@ -30,6 +30,8 @@ import {
 	CONNECT_GZIP_FLAG,
 	DEFAULT_MAX_TOKENS,
 	UPSTREAM_BASE,
+	asUuid,
+	basicAuthorization,
 	buildClientMetadata,
 	normalizeToken,
 	parseConnectTrailer,
@@ -41,8 +43,13 @@ import {
 	readFields,
 	WIRE_BYTES,
 	WIRE_VARINT,
+	resolveUserId,
 	sentryTrace,
+	sessionName,
+	stableUuid,
+	upstreamPost,
 	wrapConnectFrame,
+	type UpstreamResponse,
 } from "./devin";
 
 const CHAT_PATH = "/exa.api_server_pb.ApiServerService/GetChatMessage";
@@ -78,6 +85,7 @@ const RequestField = {
 	enabled: 20,
 	modelUid: 21,
 	sessionUuid: 22,
+	sessionTag: 28,
 } as const;
 
 const ToolDefinitionField = { name: 1, description: 2, parameters: 3 } as const;
@@ -108,6 +116,7 @@ interface ChatRequest {
 	cascadeId: string;
 	sessionUuid: string;
 	turnIndex: number;
+	sessionTag?: string;
 	maxTokens: number;
 	temperature?: number;
 	topP?: number;
@@ -185,11 +194,7 @@ function buildRequest(request: ChatRequest): Buffer {
 		parts.push(pbBytes(RequestField.tools, encoded));
 	}
 
-	const lastPrompt = request.prompts.at(-1);
-	const previousPrompt = request.prompts.at(-2);
-	const startsUserTurn =
-		lastPrompt?.source === PROMPT_SOURCE_USER &&
-		(request.turnIndex === 0 || previousPrompt?.source !== PROMPT_SOURCE_USER);
+	const startsUserTurn = request.prompts.at(-1)?.source === PROMPT_SOURCE_USER;
 
 	const thread: Buffer[] = [pbString(ThreadField.sessionId, request.threadId)];
 	if (request.turnIndex > 0) thread.push(pbVarint(ThreadField.turnIndex, request.turnIndex));
@@ -203,6 +208,7 @@ function buildRequest(request: ChatRequest): Buffer {
 		pbString(RequestField.modelUid, request.modelUid),
 		pbString(RequestField.sessionUuid, request.sessionUuid),
 	);
+	if (request.sessionTag) parts.push(pbString(RequestField.sessionTag, request.sessionTag));
 
 	return Buffer.concat(parts);
 }
@@ -307,15 +313,26 @@ interface ActiveToolCall {
 	arguments: string;
 }
 
+function isCompleteJson(text: string): boolean {
+	try {
+		JSON.parse(text);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 class ResponseAccumulator {
 	private started = false;
 	private textIndex = -1;
 	private thinkingIndex = -1;
 	private thinkingClosed = false;
-	private lastCallKey: string | undefined;
+	private lastCall: ActiveToolCall | undefined;
+	private readonly usedCallIds = new Set<string>();
+	private readonly callsByUpstreamId = new Map<string, ActiveToolCall>();
 	private stopReason: number | undefined;
 	private signature: string | undefined;
-	private readonly activeCalls = new Map<string, ActiveToolCall>();
+	private readonly activeCalls: ActiveToolCall[] = [];
 
 	constructor(
 		private readonly stream: AssistantMessageEventStream,
@@ -393,14 +410,15 @@ class ResponseAccumulator {
 	private applyToolCallDelta(delta: ToolCallDelta): void {
 		this.ensureStarted();
 		this.closeThinking();
-		const key = delta.id || (delta.name ? `name:${delta.name}` : this.lastCallKey) || randomUUID();
-		const active = this.activeCalls.get(key) ?? this.startToolCall(key, delta);
+		const active = this.resolveToolCall(delta);
+		if (!active) return;
 		if (delta.name && !active.call.name) active.call.name = delta.name;
 		if (!delta.arguments) return;
 
 		const cumulative = Boolean(active.arguments) && delta.arguments.startsWith(active.arguments);
 		const chunk = cumulative ? delta.arguments.slice(active.arguments.length) : delta.arguments;
 		active.arguments = cumulative ? delta.arguments : active.arguments + delta.arguments;
+		if (!chunk) return;
 		this.stream.push({
 			type: "toolcall_delta",
 			contentIndex: active.contentIndex,
@@ -409,17 +427,41 @@ class ResponseAccumulator {
 		});
 	}
 
-	private startToolCall(key: string, delta: ToolCallDelta): ActiveToolCall {
+	private resolveToolCall(delta: ToolCallDelta): ActiveToolCall | undefined {
+		const existing = delta.id ? this.callsByUpstreamId.get(delta.id) : undefined;
+		if (delta.name) {
+			const continues =
+				existing &&
+				(!existing.call.name || existing.call.name === delta.name) &&
+				!(
+					existing.arguments &&
+					delta.arguments &&
+					!delta.arguments.startsWith(existing.arguments) &&
+					isCompleteJson(existing.arguments)
+				);
+			return continues ? existing : this.startToolCall(delta);
+		}
+		if (existing) return existing;
+		if (this.lastCall) return this.lastCall;
+		return delta.arguments || delta.id ? this.startToolCall(delta) : undefined;
+	}
+
+	private startToolCall(delta: ToolCallDelta): ActiveToolCall {
+		const upstreamId = delta.id || randomUUID();
+		let id = upstreamId;
+		for (let n = 2; this.usedCallIds.has(id); n += 1) id = `${upstreamId}_${n}`;
+		this.usedCallIds.add(id);
 		const call: ToolCall = {
 			type: "toolCall",
-			id: delta.id || randomUUID(),
+			id,
 			name: delta.name || "",
 			arguments: {},
 		};
 		const active: ActiveToolCall = { call, contentIndex: this.output.content.length, arguments: "" };
 		this.output.content.push(call);
-		this.activeCalls.set(key, active);
-		this.lastCallKey = key;
+		this.activeCalls.push(active);
+		this.callsByUpstreamId.set(upstreamId, active);
+		this.lastCall = active;
 		this.stream.push({ type: "toolcall_start", contentIndex: active.contentIndex, partial: this.output });
 		return active;
 	}
@@ -445,7 +487,7 @@ class ResponseAccumulator {
 	private signatureTarget(): { type?: string } | undefined {
 		if (this.thinkingIndex !== -1) return this.output.content[this.thinkingIndex] as { type?: string };
 		if (this.textIndex !== -1) return this.output.content[this.textIndex] as { type?: string };
-		return [...this.activeCalls.values()].at(-1)?.call;
+		return this.activeCalls.at(-1)?.call;
 	}
 
 	private closeThinking(): void {
@@ -468,7 +510,7 @@ class ResponseAccumulator {
 	}
 
 	private closeToolCalls(): void {
-		for (const active of this.activeCalls.values()) {
+		for (const active of this.activeCalls) {
 			try {
 				active.call.arguments = active.arguments ? (JSON.parse(active.arguments) as ToolCall["arguments"]) : {};
 			} catch {
@@ -484,7 +526,7 @@ class ResponseAccumulator {
 	}
 
 	private resolveStopReason(): FinalStopReason {
-		if (this.activeCalls.size > 0 || this.stopReason === UpstreamStopReason.toolCalls) return "toolUse";
+		if (this.activeCalls.length > 0 || this.stopReason === UpstreamStopReason.toolCalls) return "toolUse";
 		if (this.stopReason === UpstreamStopReason.incomplete || this.stopReason === UpstreamStopReason.maxTokens) return "length";
 		return "stop";
 	}
@@ -494,20 +536,22 @@ interface SessionState {
 	threadId: string;
 	cascadeId: string;
 	sessionUuid: string;
+	name: string;
 	turnIndex: number;
 }
 
 let fallbackSessionId = randomUUID();
 const sessionStates = new Map<string, SessionState>();
 
-function nextSessionState(sessionKey: string): SessionState {
+function nextSessionState(sessionKey: string, priorTurns: number): SessionState {
 	let state = sessionStates.get(sessionKey);
 	if (!state) {
 		state = {
-			threadId: sessionKey,
-			cascadeId: randomUUID(),
-			sessionUuid: randomUUID(),
-			turnIndex: 0,
+			threadId: asUuid(sessionKey, "devin-thread"),
+			cascadeId: stableUuid(`devin-cascade:${sessionKey}`),
+			sessionUuid: stableUuid(`devin-session:${sessionKey}`),
+			name: sessionName(sessionKey),
+			turnIndex: priorTurns,
 		};
 		sessionStates.set(sessionKey, state);
 	}
@@ -531,126 +575,116 @@ interface StreamContext {
 	abortController: AbortController;
 }
 
-async function postChatRequest(context: StreamContext, body: Buffer, token: string): Promise<Response> {
-	const chatUrl = `${(context.model.baseUrl || UPSTREAM_BASE).replace(/\/+$/, "")}${CHAT_PATH}`;
-	const headers: Record<string, string> = {
-		...context.model.headers,
-		...context.options?.headers,
-		Authorization: `Basic ${token}-${token}`,
-		"Content-Type": "application/connect+proto",
-		"Connect-Protocol-Version": "1",
-		"connect-content-encoding": "gzip",
-		Accept: "*/*",
-		"Accept-Encoding": "gzip",
-		"Sentry-Trace": sentryTrace(),
-	};
-	let framed = wrapConnectFrame(body);
+function toBuffer(raw: unknown, encoding?: string): Buffer | undefined {
+	if (Buffer.isBuffer(raw)) return raw;
+	if (raw instanceof Uint8Array) return Buffer.from(raw);
+	if (typeof raw === "string") return Buffer.from(raw, encoding === "base64" ? "base64" : "utf8");
+	return undefined;
+}
 
-	const instrumented = { url: chatUrl, headers, body: body.toString("base64"), encoding: "base64" as const };
+async function postChatRequest(context: StreamContext, body: Buffer, token: string): Promise<UpstreamResponse> {
+	const chatUrl = `${(context.model.baseUrl || UPSTREAM_BASE).replace(/\/+$/, "")}${CHAT_PATH}`;
+	const headers: Array<[string, string]> = [
+		["authorization", basicAuthorization(token)],
+		["sentry-trace", sentryTrace()],
+		["connect-content-encoding", "gzip"],
+		["content-type", "application/connect+proto"],
+		["connect-protocol-version", "1"],
+		["accept", "*/*"],
+		["accept-encoding", "gzip"],
+	];
+	const reserved = new Set(headers.map(([key]) => key));
+	for (const [key, value] of Object.entries({ ...context.model.headers, ...context.options?.headers })) {
+		if (typeof value === "string" && !reserved.has(key.toLowerCase())) headers.push([key.toLowerCase(), value]);
+	}
+
+	let payload = body;
+	const instrumented = {
+		url: chatUrl,
+		headers: Object.fromEntries(headers),
+		body: body.toString("base64"),
+		encoding: "base64" as const,
+	};
 	const replacement = (await context.options?.onPayload?.(instrumented, context.model)) as
 		| { body?: unknown; encoding?: string }
 		| undefined;
-	if (replacement?.body !== undefined) {
-		const raw = replacement.body;
-		const replacementBody = Buffer.isBuffer(raw)
-			? raw
-			: raw instanceof Uint8Array
-				? Buffer.from(raw)
-				: typeof raw === "string"
-					? Buffer.from(raw, replacement.encoding === "base64" ? "base64" : "utf8")
-					: undefined;
-		if (replacementBody) framed = wrapConnectFrame(replacementBody);
-	}
+	if (replacement?.body !== undefined) payload = toBuffer(replacement.body, replacement.encoding) ?? payload;
 
-	const doFetch = context.options?.fetch ?? fetch;
-	const response = await doFetch(chatUrl, {
-		method: "POST",
-		headers,
-		body: new Uint8Array(framed),
+	const response = await upstreamPost(chatUrl, headers, wrapConnectFrame(payload), {
 		signal: context.abortController.signal,
+		fetch: context.options?.fetch,
 	});
-	const responseHeaders: Record<string, string> = {};
-	response.headers.forEach((value, key) => {
-		responseHeaders[key] = value;
-	});
-	await context.options?.onResponse?.({ status: response.status, headers: responseHeaders }, context.model);
+	await context.options?.onResponse?.({ status: response.status, headers: response.headers }, context.model);
 	return response;
 }
 
-async function readFramePayloads(response: Response, onFrame: (payload: Buffer) => Promise<void>): Promise<void> {
-	const reader = response.body?.getReader();
-	if (!reader) return;
-
-	const consumeFrames = async (pending: Buffer): Promise<Buffer> => {
-		const frame = readConnectFrame(pending);
-		if (!frame) return pending;
-
-		const payload = (frame.flag & CONNECT_GZIP_FLAG) !== 0 ? gunzipSync(frame.payload) : frame.payload;
-		if ((frame.flag & CONNECT_END_STREAM_FLAG) !== 0) {
-			const trailer = parseConnectTrailer(payload);
-			if (trailer?.error) {
-				const code = trailer.error.code ? ` (${trailer.error.code})` : "";
-				throw new Error(`Devin upstream error${code}: ${trailer.error.message ?? "unknown"}`);
+async function readFramePayloads(response: UpstreamResponse, onFrame: (payload: Buffer) => Promise<void>): Promise<void> {
+	let pending: Buffer = Buffer.alloc(0);
+	for await (const chunk of response.body) {
+		pending = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+		for (let frame = readConnectFrame(pending); frame; frame = readConnectFrame(pending)) {
+			pending = frame.rest;
+			const payload = (frame.flag & CONNECT_GZIP_FLAG) !== 0 ? gunzipSync(frame.payload) : frame.payload;
+			if ((frame.flag & CONNECT_END_STREAM_FLAG) !== 0) {
+				const trailer = parseConnectTrailer(payload);
+				if (trailer?.error) {
+					const code = trailer.error.code ? ` (${trailer.error.code})` : "";
+					throw new Error(`Devin upstream error${code}: ${trailer.error.message ?? "unknown"}`);
+				}
+			} else {
+				await onFrame(payload);
 			}
-		} else {
-			await onFrame(payload);
 		}
-
-		return consumeFrames(frame.rest);
-	};
-
-	const readChunks = async (pending: Buffer): Promise<void> => {
-		const { done, value } = await reader.read();
-		if (done) return;
-		const leftover = await consumeFrames(Buffer.concat([pending, Buffer.from(value)]));
-		return readChunks(leftover);
-	};
-
-	await readChunks(Buffer.alloc(0));
+	}
 }
+
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+const USER_ID_LOOKUP_TIMEOUT_MS = 3000;
 
 async function runStream(context: StreamContext): Promise<void> {
 	const rawToken = context.options?.apiKey;
 	if (!rawToken) throw new Error("Not logged in to Devin. Run /login devin.");
 	const token = normalizeToken(rawToken);
 
+	const messages = context.context.messages;
 	const sessionKey = context.options?.sessionId?.trim() || fallbackSessionId;
-	const session = nextSessionState(sessionKey);
+	const priorTurns = messages.filter((message) => message.role === "assistant").length;
+	const session = nextSessionState(sessionKey, priorTurns);
 
 	const modelUid = resolveModelUid(context.model.id, context.options?.reasoning);
 	context.output.responseModel = modelUid;
 
-	const transcript = collapseSystemMessages(context.context);
-	const tools = (getCurrentTools(transcript.messages) || []).map((tool) => ({
+	const initialSystem = getInitialSystemMessage(messages);
+	const tools = getCurrentTools(messages).map((tool) => ({
 		name: tool.name,
 		description: tool.description ?? "",
 		parametersJson: JSON.stringify(tool.parameters ?? {}),
 	}));
 
-function finiteNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-	const maxOutputCap = context.model.maxTokens || DEFAULT_MAX_TOKENS;
+	const userId = await resolveUserId(token, USER_ID_LOOKUP_TIMEOUT_MS);
 	const samplingParams = context.options?.samplingParams;
 	const body = buildRequest({
 		token,
 		modelUid,
-		systemPrompt: getCurrentSystemPrompt(transcript.messages) || "",
-		prompts: toPrompts(transcript, { provider: context.model.provider, id: modelUid }),
+		systemPrompt: initialSystem ? getSystemMessageText(initialSystem) : "",
+		prompts: toPrompts(context.context, { provider: context.model.provider, id: modelUid }),
 		tools,
 		threadId: session.threadId,
 		cascadeId: session.cascadeId,
 		sessionUuid: session.sessionUuid,
 		turnIndex: session.turnIndex,
-		maxTokens: Math.min(context.options?.maxTokens ?? maxOutputCap, maxOutputCap),
+		sessionTag: userId ? `${userId}:${session.name}` : undefined,
+		maxTokens: catalogMaxOutputTokens(modelUid) ?? context.model.maxTokens ?? DEFAULT_MAX_TOKENS,
 		temperature: finiteNumber(samplingParams?.temperature) ?? context.options?.temperature,
 		topP: finiteNumber(samplingParams?.topP),
 		topK: finiteNumber(samplingParams?.topK),
 	});
 
 	const response = await postChatRequest(context, body, token);
-	if (!response.ok || !response.body) {
+	if (response.status < 200 || response.status >= 300) {
 		const detail = await response.text().catch(() => "");
 		const suffix = detail ? `: ${detail.slice(0, 300)}` : "";
 		throw new Error(`Devin upstream HTTP ${response.status}${suffix}`);
