@@ -41,11 +41,16 @@ Wire format re-verified against Devin CLI `3000.15.14` traffic (live captures an
 
 ## [0.2.0] - 2026-11-21
 
-- Migrated imports and OAuth login flow from `@earendil-works/pi-ai/compat` to native `@earendil-works/pi-ai`.
-- Added prompt caching breakpoints (`cacheControl`) on recent user and tool-result turns, plus `promptCache: { short: 300 }` on Claude models.
-- Removed trailing synthetic `"Continue."` prompts after tool results and fixed parallel `toolCallId` matching.
-- Parsed full model family metadata, real `maxOutputTokens`, reasoning flags, and thinking-toggle resolution from `GetCliModelConfigs`.
-- Honored `model.baseUrl`, custom headers, `samplingParams`, and `allowNetwork: false` during offline catalog refresh.
+- Migrated imports and OAuth login flow from `@earendil-works/pi-ai/compat` to native
+  `@earendil-works/pi-ai`.
+- Added prompt caching breakpoints (`cacheControl`) on recent user and tool-result turns, plus
+  `promptCache: { short: 300 }` on Claude models.
+- Removed trailing synthetic `"Continue."` prompts after tool results and fixed parallel
+  `toolCallId` matching.
+- Parsed full model family metadata, real `maxOutputTokens`, reasoning flags, and thinking-toggle
+  resolution from `GetCliModelConfigs`.
+- Honored `model.baseUrl`, custom headers, `samplingParams`, and `allowNetwork: false` during
+  offline catalog refresh.
 
 ## [0.1.1] - 2026-11-21
 
