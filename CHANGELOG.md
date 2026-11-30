@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.3.0] - 2026-12-01
+
+Wire format re-verified against Devin CLI `3000.15.14` traffic (live captures and replays).
+
+- Bumped client metadata to `3000.15.14`.
+- Catalog requests send the CLI capability list (metadata field 30). Without it the server
+  returned 318 instead of 819 models. Review and internal helper models (`session-titler`,
+  `swe-check`, ...) are hidden, and `adaptive` is now listed. Older catalog caches are refreshed.
+- Requests go over HTTP/2 with the CLI's header set and order, without the `user-agent`,
+  `accept-language` and `sec-fetch-mode` headers that `fetch` adds. Falls back to `fetch` when a
+  custom fetch or a proxy env var is set.
+- Chat requests carry the CLI session tag (field 28, `<user_id>:<adjective-noun>`). `user_id`
+  comes from `GET api.devin.ai/v3/self` and is cached on disk.
+- `maxTokens` is the model's catalog output ceiling (65536 for `swe-2-1`, 128000 for Claude),
+  like the CLI.
+- Tool-call streaming starts a new call when a frame names a different tool, even if the upstream
+  id repeats, and keeps tool call ids unique.
+- Prompt caching:
+  - Cache breakpoints match the CLI: the latest real user message, plus the trailing tool result
+    during a tool loop.
+  - Thread, cascade and session ids are derived from the Pi session id. The thread id selects the
+    backend deployment, so a resumed session reaches its warm cache again.
+  - Thinking signature types (`anthropic`, `openai`, `gemini`, `sealed`) are recovered after a
+    restart instead of being dropped, which used to change the replayed history.
+  - Mid-conversation system messages are sent in place as context prompts, like the CLI's
+    `<available_skills>`, instead of being folded into the system prompt, which used to
+    invalidate the whole cached prefix.
+- The user-turn marker (thread field 4) is sent whenever the transcript ends on a user prompt.
+- Added the MIT `LICENSE` file.
+
 ## [0.2.2] - 2026-11-21
 
 - Republished `0.2.1` to npm to fix missing tarball propagation.
