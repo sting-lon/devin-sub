@@ -18,6 +18,7 @@ export const API_BASE = "https://api.devin.ai";
 
 export const DEFAULT_MAX_TOKENS = 128_000;
 export const MAX_OUTPUT_TOKENS = 64_000;
+export const CLI_MAX_OUTPUT_TOKENS = 128_000;
 
 export const EXTENSION_DIR = join(
 	process.env.USERPROFILE ?? process.env.HOME ?? tmpdir(),
@@ -185,7 +186,7 @@ export const TOKEN_PREFIX = "devin-session-token$";
 
 const CLIENT_NAME = "devin-cli";
 const CLIENT_PRODUCT = "chisel";
-const CLIENT_VERSION = "3000.15.14";
+const CLIENT_VERSION = "3000.17.16";
 const CLIENT_LOCALE = "en";
 const FINGERPRINT_HEX_LENGTH = 732;
 const CLIENT_CAPABILITIES = Buffer.from([3, 4, 6, 7, 8]);
@@ -210,6 +211,12 @@ function fingerprint(): string {
 export function normalizeToken(token: string): string {
 	const trimmed = token.trim();
 	return trimmed.startsWith(TOKEN_PREFIX) ? trimmed : `${TOKEN_PREFIX}${trimmed}`;
+}
+
+export function stripTrailingSlashes(url: string): string {
+	let end = url.length;
+	while (end > 0 && url[end - 1] === "/") end -= 1;
+	return url.slice(0, end);
 }
 
 export function sentryTrace(): string {

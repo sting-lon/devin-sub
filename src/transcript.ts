@@ -1,38 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { SystemMessage, ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
-
-export interface DevinImage {
-	data: string;
-	mimeType: string;
-}
-
-export interface DevinToolCallPrompt {
-	id: string;
-	name: string;
-	arguments: string;
-}
-
-export const PROMPT_SOURCE_USER = 1;
-export const PROMPT_SOURCE_ASSISTANT = 2;
-export const PROMPT_SOURCE_TOOL = 4;
+import {
+	PROMPT_SOURCE_ASSISTANT,
+	PROMPT_SOURCE_TOOL,
+	PROMPT_SOURCE_USER,
+	type DevinImage,
+	type DevinPrompt,
+	type DevinToolCallPrompt,
+} from "./wire";
 
 type PromptSource = typeof PROMPT_SOURCE_USER | typeof PROMPT_SOURCE_ASSISTANT | typeof PROMPT_SOURCE_TOOL;
-
-export interface DevinPrompt {
-	messageId: string;
-	source: PromptSource;
-	content: string;
-	toolCalls?: DevinToolCallPrompt[];
-	toolCallId?: string;
-	cacheControl?: boolean;
-	thinking?: string;
-	signature?: string;
-	signatureType?: string;
-	images?: DevinImage[];
-	modelUid?: string;
-	injected?: boolean;
-}
 
 export interface ModelIdentity {
 	provider: string;
@@ -66,8 +44,6 @@ const SIGNATURE_TYPE_BY_MODEL: Array<[RegExp, string]> = [
 	[/^(gpt|o\d|codex|compactor)/i, "openai"],
 	[/^swe-/i, "sealed"],
 ];
-export const DATA_URL_PREFIX = /^data:[^;]+;base64,/;
-export const WHITESPACE = /\s+/g;
 const EMPTY_TOOL_OUTPUT = "(no output)";
 const IMAGE_ONLY_CONTENT = "(image)";
 const CONTINUATION_CONTENT = "Continue.";

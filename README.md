@@ -42,7 +42,7 @@ Pi stores the token in its credential store. To replace the token, run
 - If the login page opens and nothing happens, paste the full redirect URL when
   Pi prompts for it.
 - If requests fail with an authentication error, Devin revoked the token. Run
-  `/login devin` again.
+  `/login devin` again; the CLI token has no refresh token.
 
 ## Uninstall
 
@@ -53,3 +53,4 @@ pi remove npm:devin-sub
 ## License
 
 [MIT](LICENSE)
+

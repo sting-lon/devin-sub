@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.4.0] - 2026-12-10
+
+Wire format re-verified against live Devin CLI `3000.17.16` traffic.
+
+- Client metadata is `3000.17.16`.
+- `maxTokens` is clamped to 128k like the CLI. The catalog advertises larger
+  ceilings for some models (`gemini-4-neon-xhigh`: 1M, `deepseek-v4-1-flash-*`:
+  384k) while the CLI sends `128000` for every model observed.
+- `thread.turnIndex` is a per-session request counter, not an assistant-message
+  count, and it survives a restart: counters are stored in
+  `session-turns.json` next to the catalog cache. It is still omitted on the
+  first turn, exactly like the CLI.
+- Normal completions are recognized as `stop_reason = 4` instead of falling
+  through the default branch.
+- Response usage is documented field by field: `input` is the uncached prompt
+  tokens, `output` the completion tokens, and `cacheWrite` / `cacheRead` the
+  prompt cache counters. Field 6 is read but left out of every bucket.
+- `adaptive` and `fusion-*` are dropped from the catalog. Both are routers with no
+  provider of their own, and both are CLI-only: `adaptive` needs `AssignModel` to
+  pick a model per request, fusion is two models prompting each other. Sending
+  either one to `GetChatMessage` fails with `permission_denied: no API providers
+  are available`.
+- Documented the token refresh limitation: the CLI token exchange returns no
+  refresh token.
+
 ## [0.3.0] - 2026-12-01
 
 Wire format re-verified against Devin CLI `3000.15.14` traffic (live captures and replays).
@@ -54,4 +79,4 @@ Wire format re-verified against Devin CLI `3000.15.14` traffic (live captures an
 
 ## [0.1.1] - 2026-11-21
 
-- Initial public release of the Devin subscription provider for Pi.
+- Initial public release of the Devin subscription provider.
