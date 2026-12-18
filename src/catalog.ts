@@ -15,9 +15,17 @@ import {
 	readFields,
 	stripTrailingSlashes,
 	WIRE_BYTES,
+	WIRE_FIXED32,
 	WIRE_VARINT,
 	upstreamPost,
 } from "./devin";
+
+export interface ModelPricing {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+}
 
 export interface CatalogModel {
 	uid: string;
@@ -33,9 +41,10 @@ export interface CatalogModel {
 	context1m?: boolean;
 	isDefault?: boolean;
 	kind?: number;
+	pricing?: ModelPricing;
 }
 
-const CATALOG_SCHEMA = 2;
+const CATALOG_SCHEMA = 3;
 
 interface CatalogSnapshot {
 	fetchedAt: number;
@@ -50,6 +59,13 @@ const CatalogField = {
 	uid: 22,
 	spec: 23,
 	familyInfo: 30,
+	pricing: 32,
+} as const;
+
+const PricingField = {
+	name: 1,
+	price: 2,
+	unit: 3,
 } as const;
 
 const ModelSpecField = {
@@ -198,6 +214,34 @@ function parseModelSpec(buffer: Buffer, model: CatalogModel): void {
 	}
 }
 
+const MAX_SANE_PRICE = 10_000;
+
+function parsePricing(buffer: Buffer, model: CatalogModel): void {
+	let name = "";
+	let unit = "";
+	let price: number | undefined;
+	for (const entry of readFields(buffer)) {
+		if (entry.wire === WIRE_BYTES && entry.field === PricingField.name) {
+			name = (entry.value as Buffer).toString("utf8").trim();
+		} else if (entry.wire === WIRE_BYTES && entry.field === PricingField.unit) {
+			unit = (entry.value as Buffer).toString("utf8").trim();
+		} else if (entry.wire === WIRE_FIXED32 && entry.field === PricingField.price) {
+			price = Number(entry.value);
+		}
+	}
+	if (!name || price === undefined) return;
+	if (!Number.isFinite(price) || price <= 0 || price > MAX_SANE_PRICE) return;
+	if (unit && !/token/i.test(unit)) return;
+
+	const rounded = Math.round(price * 10_000) / 10_000;
+	const pricing = (model.pricing ??= {});
+	const lower = name.toLowerCase();
+	if (lower === "input") pricing.input = rounded;
+	else if (lower.includes("cache") && (lower.includes("write") || lower.includes("creat"))) pricing.cacheWrite = rounded;
+	else if (lower.includes("cach")) pricing.cacheRead = rounded;
+	else if (lower === "output") pricing.output = rounded;
+}
+
 function parseFamilyInfo(buffer: Buffer, model: CatalogModel): void {
 	for (const entry of readFields(buffer)) {
 		if (entry.wire === WIRE_BYTES && entry.field === FamilyInfoField.name) {
@@ -258,6 +302,8 @@ export function parseCatalog(buffer: Buffer): CatalogModel[] {
 				parseModelSpec(entry.value as Buffer, model);
 			} else if (entry.wire === WIRE_BYTES && entry.field === CatalogField.familyInfo) {
 				parseFamilyInfo(entry.value as Buffer, model);
+			} else if (entry.wire === WIRE_BYTES && entry.field === CatalogField.pricing) {
+				parsePricing(entry.value as Buffer, model);
 			}
 		}
 		if (model.uid && !isUnsupportedModel(model.uid) && !HIDDEN_MODEL_KINDS.has(model.kind ?? 0)) models.push(model);
@@ -345,7 +391,12 @@ export function toModels(models: CatalogModel[], allModels?: CatalogModel[]): Mo
 			reasoning,
 			...(supportsPromptCache(model.uid) ? { promptCache: { short: 300 } } : {}),
 			input: (model.multimodal ? ["text", "image"] : ["text"]) as ("text" | "image")[],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			cost: {
+				input: model.pricing?.input ?? 0,
+				output: model.pricing?.output ?? 0,
+				cacheRead: model.pricing?.cacheRead ?? 0,
+				cacheWrite: model.pricing?.cacheWrite ?? 0,
+			},
 			contextWindow: model.contextWindow,
 			maxTokens: Math.min(maxOutput, model.contextWindow),
 		};

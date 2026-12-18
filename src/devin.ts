@@ -36,6 +36,7 @@ export const WIRE_VARINT = 0;
 export const WIRE_FIXED64 = 1;
 export const WIRE_BYTES = 2;
 const WIRE_FIXED32 = 5;
+export { WIRE_FIXED32 };
 
 export const CONNECT_GZIP_FLAG = 0x01;
 export const CONNECT_END_STREAM_FLAG = 0x02;
@@ -145,7 +146,9 @@ export function* readFields(buffer: Buffer): Generator<ProtoField> {
 		}
 
 		if (wire === WIRE_FIXED32) {
+			const value = buffer.readFloatLE(position);
 			position += 4;
+			yield { field, wire, value, raw: buffer.subarray(start, position) };
 			continue;
 		}
 
@@ -186,7 +189,7 @@ export const TOKEN_PREFIX = "devin-session-token$";
 
 const CLIENT_NAME = "devin-cli";
 const CLIENT_PRODUCT = "chisel";
-const CLIENT_VERSION = "3000.17.16";
+const CLIENT_VERSION = "3000.17.20";
 const CLIENT_LOCALE = "en";
 const FINGERPRINT_HEX_LENGTH = 732;
 const CLIENT_CAPABILITIES = Buffer.from([3, 4, 6, 7, 8]);

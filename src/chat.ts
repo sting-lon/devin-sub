@@ -44,6 +44,7 @@ import { clearSignatures, rememberSignature, toPrompts } from "./transcript";
 import {
 	UpstreamStopReason,
 	buildRequest,
+	leanParametersJson,
 	parseFrame,
 	type ParsedFrame,
 	type ToolCallDelta,
@@ -57,6 +58,14 @@ interface ActiveToolCall {
 	call: ToolCall;
 	contentIndex: number;
 	arguments: string;
+}
+
+const UPSTREAM_INVALID_ARGUMENT = /Devin upstream error.*invalid_argument/i;
+
+export function shouldRetryWithLeanTools(error: unknown, toolCount: number, hasContent: boolean): boolean {
+	if (toolCount === 0 || hasContent) return false;
+	const message = error instanceof Error ? error.message : String(error);
+	return UPSTREAM_INVALID_ARGUMENT.test(message);
 }
 
 function isCompleteJson(text: string): boolean {
@@ -84,6 +93,10 @@ class ResponseAccumulator {
 		private readonly stream: AssistantMessageEventStream,
 		private readonly output: AssistantMessage,
 	) {}
+
+	get hasContent(): boolean {
+		return this.started;
+	}
 
 	apply(frame: ParsedFrame): void {
 		if (frame.stopReason !== undefined) this.stopReason = frame.stopReason;
@@ -444,39 +457,50 @@ async function runStream(context: StreamContext): Promise<void> {
 	const userId = await resolveUserId(token, USER_ID_LOOKUP_TIMEOUT_MS);
 	const samplingParams = context.options?.samplingParams;
 	const catalogMaxTokens = catalogMaxOutputTokens(modelUid);
-	const body = buildRequest(
-		{
-			token,
-			modelUid,
-			systemPrompt: initialSystem ? getSystemMessageText(initialSystem) : "",
-			prompts: toPrompts(context.context, { provider: context.model.provider, id: modelUid }),
-			tools,
-			threadId: session.threadId,
-			cascadeId: session.cascadeId,
-			sessionUuid: session.sessionUuid,
-			turnIndex: session.turnIndex,
-			sessionTag: userId ? `${userId}:${session.name}` : undefined,
-			maxTokens: Math.min(catalogMaxTokens ?? context.model.maxTokens ?? DEFAULT_MAX_TOKENS, CLI_MAX_OUTPUT_TOKENS),
-			temperature: finiteNumber(samplingParams?.temperature) ?? context.options?.temperature,
-			topP: finiteNumber(samplingParams?.topP),
-			topK: finiteNumber(samplingParams?.topK),
-		},
-		buildClientMetadata(token),
-	);
+	const accumulator = new ResponseAccumulator(context.stream, context.output);
 
-	const response = await postChatRequest(context, body, token);
-	if (response.status < 200 || response.status >= 300) {
-		const detail = await response.text().catch(() => "");
-		const suffix = detail ? `: ${detail.slice(0, 300)}` : "";
-		throw new Error(`Devin upstream HTTP ${response.status}${suffix}`);
+	const send = async (toolDefs: typeof tools): Promise<void> => {
+		const body = buildRequest(
+			{
+				token,
+				modelUid,
+				systemPrompt: initialSystem ? getSystemMessageText(initialSystem) : "",
+				prompts: toPrompts(context.context, { provider: context.model.provider, id: modelUid }),
+				tools: toolDefs,
+				threadId: session.threadId,
+				cascadeId: session.cascadeId,
+				sessionUuid: session.sessionUuid,
+				turnIndex: session.turnIndex,
+				sessionTag: userId ? `${userId}:${session.name}` : undefined,
+				maxTokens: Math.min(catalogMaxTokens ?? context.model.maxTokens ?? DEFAULT_MAX_TOKENS, CLI_MAX_OUTPUT_TOKENS),
+				temperature: finiteNumber(samplingParams?.temperature) ?? context.options?.temperature,
+				topP: finiteNumber(samplingParams?.topP),
+				topK: finiteNumber(samplingParams?.topK),
+			},
+			buildClientMetadata(token),
+		);
+
+		const response = await postChatRequest(context, body, token);
+		if (response.status < 200 || response.status >= 300) {
+			const detail = await response.text().catch(() => "");
+			const suffix = detail ? `: ${detail.slice(0, 300)}` : "";
+			throw new Error(`Devin upstream HTTP ${response.status}${suffix}`);
+		}
+
+		await readFramePayloads(response, async (payload) => {
+			const parsed = parseFrame(payload);
+			await context.options?.onProviderStreamEvent?.(parsed, context.model);
+			accumulator.apply(parsed);
+		});
+	};
+
+	try {
+		await send(tools);
+	} catch (error) {
+		if (!shouldRetryWithLeanTools(error, tools.length, accumulator.hasContent)) throw error;
+		await send(tools.map((tool) => ({ ...tool, parametersJson: leanParametersJson(tool.parametersJson) })));
 	}
 
-	const accumulator = new ResponseAccumulator(context.stream, context.output);
-	await readFramePayloads(response, async (payload) => {
-		const parsed = parseFrame(payload);
-		await context.options?.onProviderStreamEvent?.(parsed, context.model);
-		accumulator.apply(parsed);
-	});
 	const stopReason = accumulator.finish();
 
 	context.stream.push({ type: "done", reason: stopReason, message: context.output });

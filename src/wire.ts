@@ -93,6 +93,76 @@ const ThreadField = { sessionId: 1, turnIndex: 2, marker: 3, userTurnBoundary: 4
 const Sampling = { flag: 1, maxTokens: 2, reservedTokens: 3, temperature: 5, topK: 7, topP: 8 } as const;
 const SAMPLING_DEFAULTS = { flag: 1, reservedTokens: 400, topK: 40, topP: 0.95, temperature: 1 } as const;
 
+const SCHEMA_PATTERN_KEYWORD = "pattern";
+const SCHEMA_LENGTH_KEYWORDS = ["minLength", "maxLength"] as const;
+
+function sanitizeSchemaNode(node: unknown): unknown {
+	if (Array.isArray(node)) return node.map(sanitizeSchemaNode);
+	if (!node || typeof node !== "object") return node;
+	const record = node as Record<string, unknown>;
+	for (const [key, value] of Object.entries(record)) record[key] = sanitizeSchemaNode(value);
+	if (record[SCHEMA_PATTERN_KEYWORD] !== undefined) {
+		const hasLengthLimit = SCHEMA_LENGTH_KEYWORDS.some((key) => record[key] !== undefined);
+		if (hasLengthLimit) for (const key of SCHEMA_LENGTH_KEYWORDS) delete record[key];
+	}
+	return record;
+}
+
+export function sanitizeParametersJson(json: string): string {
+	if (!json) return json;
+	try {
+		return JSON.stringify(sanitizeSchemaNode(JSON.parse(json)));
+	} catch {
+		return json;
+	}
+}
+
+const SCHEMA_KEEP_KEYWORDS = new Set([
+	"type",
+	"properties",
+	"required",
+	"items",
+	"enum",
+	"description",
+	"additionalProperties",
+	"anyOf",
+	"oneOf",
+	"allOf",
+	"$ref",
+	"definitions",
+	"$defs",
+]);
+
+function leanSchemaNode(node: unknown): unknown {
+	if (Array.isArray(node)) return node.map(leanSchemaNode);
+	if (!node || typeof node !== "object") return node;
+	const record = node as Record<string, unknown>;
+	if (Array.isArray(record.required)) record.required = record.required.filter((v): v is string => typeof v === "string");
+	if (record.properties && typeof record.properties === "object") {
+		const properties: Record<string, unknown> = {};
+		for (const [key, value] of Object.entries(record.properties as Record<string, unknown>)) {
+			properties[key] = leanSchemaNode(value);
+		}
+		record.properties = properties;
+	}
+	for (const keyword of ["items", "anyOf", "oneOf", "allOf", "definitions", "$defs"]) {
+		if (record[keyword] !== undefined) record[keyword] = leanSchemaNode(record[keyword]);
+	}
+	for (const keyword of Object.keys(record)) {
+		if (!SCHEMA_KEEP_KEYWORDS.has(keyword)) delete record[keyword];
+	}
+	return record;
+}
+
+export function leanParametersJson(json: string): string {
+	if (!json) return json;
+	try {
+		return JSON.stringify(leanSchemaNode(JSON.parse(json)));
+	} catch {
+		return json;
+	}
+}
+
 const REQUEST_FLAG_VALUE = 5;
 const REQUEST_ENABLED_VALUE = 1;
 const THREAD_MARKER_VALUE = 4;
@@ -163,7 +233,9 @@ export function buildRequest(request: ChatRequest, metadata: Buffer): Buffer {
 		const encoded = Buffer.concat([
 			pbString(ToolDefinitionField.name, tool.name),
 			tool.description ? pbString(ToolDefinitionField.description, tool.description) : Buffer.alloc(0),
-			tool.parametersJson ? pbBytes(ToolDefinitionField.parameters, Buffer.from(tool.parametersJson, "utf8")) : Buffer.alloc(0),
+			tool.parametersJson
+				? pbBytes(ToolDefinitionField.parameters, Buffer.from(sanitizeParametersJson(tool.parametersJson), "utf8"))
+				: Buffer.alloc(0),
 		]);
 		parts.push(pbBytes(RequestField.tools, encoded));
 	}

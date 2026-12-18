@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.1] - 2026-12-18
+
+Wire format re-verified against Devin CLI `3000.17.20` traffic.
+
+- Bumped client metadata to `3000.17.20`.
+- FIX: the `deepseek-v4-1-flash-1214` family (`none`/`low`/`high`/`max`) rejects
+  the whole request with
+  `invalid_argument: There is an issue with this request, please try a different model.`
+  whenever a tool parameter schema has a string node carrying both `pattern` and
+  `minLength`/`maxLength`. The message blames the model, but it is the schema:
+  the same payload without those length keywords, or with `1017`/`pro`, succeeds.
+  Tool schemas are now sanitized on the way out (the length keywords are dropped
+  when a `pattern` is present) and every model accepts the same tool set. This
+  hit any session with the Firecrawl MCP tools loaded, whose
+  `includeDomains`/`excludeDomains` parameters use exactly that combination.
+- Tool schemas are sent in two stages: if the upstream still answers
+  `invalid_argument` before any content has streamed, the request is retried once with
+  fully lean schemas (`leanParametersJson`), so an unexpected schema cannot fail a
+  turn on its own.
+- Model costs are read from the catalog price table (field 32: `Input`, `Cached input`,
+  `Output` per 1M tokens) instead of being reported as zero. `CATALOG_SCHEMA` is bumped
+  to 3 so caches without pricing refresh.
+- `readFields` now surfaces `fixed32` fields (they were skipped), which the price table
+  needs.
+- Checked while reproducing the failure: `anyOf`, 12 KB schemas, deep nesting, `enum`,
+  `minimum`/`maximum` and `minItems`/`maxItems` are all accepted; only
+  `pattern` + `minLength`/`maxLength` on one node is rejected.
+
 ## [0.4.0] - 2026-12-10
 
 Wire format re-verified against live Devin CLI `3000.17.16` traffic.
